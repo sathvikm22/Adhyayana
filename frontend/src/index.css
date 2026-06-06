@@ -1,0 +1,63 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 60 7% 97%;
+    --foreground: 0 4% 8%;
+    --card: 0 0% 100%;
+    --card-foreground: 0 4% 8%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 0 4% 8%;
+    --primary: 10 100% 60%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 0 4% 8%;
+    --secondary-foreground: 0 0% 100%;
+    --muted: 60 7% 97%;
+    --muted-foreground: 0 0% 53%;
+    --accent: 270 85% 78%;
+    --accent-foreground: 0 0% 100%;
+    --destructive: 0 84% 60%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 0 0% 93%;
+    --input: 0 0% 93%;
+    --ring: 10 100% 60%;
+    --radius: 1.5rem;
+
+    /* ExamAI custom tokens */
+    --examai-black: 0 4% 8%;
+    --examai-orange: 10 100% 60%;
+    --examai-purple: 270 85% 78%;
+    --examai-yellow: 44 97% 62%;
+    --examai-cream: 60 7% 97%;
+    --examai-outer: 197 25% 78%;
+    --examai-muted: 0 0% 53%;
+    --examai-border: 0 0% 93%;
+    --examai-progress-track: 0 0% 88%;
+
+    --yellow-card: 48 100% 93%;
+    --purple-card: 261 100% 96%;
+    --blue-card: 209 100% 95%;
+    --green-card: 153 100% 95%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  html,
+  body,
+  #root {
+    min-height: 100vh;
+    height: 100%;
+  }
+  body {
+    font-family: 'Inter', sans-serif;
+    /* Let the app layout own the page background instead of forcing a blue outer shell */
+    @apply bg-background text-foreground antialiased;
+  }
+}

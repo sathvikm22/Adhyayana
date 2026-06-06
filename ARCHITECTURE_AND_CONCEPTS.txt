@@ -1,0 +1,389 @@
+================================================================================
+  ADHYAYANA / EXAMAI ENGINE — COMPLETE ARCHITECTURE & CONCEPT DOCUMENT
+  Hackathon product pitch: full codebase analysis, RAG, LangChain, infra, Q&A
+================================================================================
+
+This document describes the entire working architecture, RAG strategies,
+LangChain/LangGraph orchestration, infrastructure choices, and every model
+and concept used — for PDF ingestion, tutor bot, quiz generation, and more.
+It also answers judge-style questions (e.g. duplicate uploads, RAG choices,
+multi-modal, Snowflake/Groq/Gemini usage).
+
+--------------------------------------------------------------------------------
+1. HIGH-LEVEL ARCHITECTURE
+--------------------------------------------------------------------------------
+
+The system is a competitive exam prep platform with:
+
+  • PDF ingestion pipeline (parse → chunk → embed → index) — async via Celery
+  • Tutor bot (doubt resolution) — 8-agent LangGraph + 12 RAG strategies
+  • Quiz generation — Bloom’s taxonomy, IRT, RAG Fusion, question parsing
+  • Mock paper generation — long-context map-reduce over chapter summaries
+  • Knowledge graph (Neo4j) — entities/relationships from chunks; study plans
+  • Analytics & study plans — IRT, SM-2, mastery, planner agent
+
+Data flow summary:
+
+  Upload PDF → FastAPI → Celery (parse_queue) → parse PDF, chunk, dedupe
+       → embed_queue → embed (Gemini for small docs / BGE-M3 or Arctic for large)
+       → index_queue → Qdrant upsert + PostgreSQL chunks insert
+  Optional: S3 Tier 0 (raw PDF), S3 Tier 1 (chunk metadata JSON)
+
+  User question → /api/chat → Redis answer cache? → LangGraph invoke
+       → Supervisor (intent) → Router (query type) → Retriever (Agentic RAG)
+       → Grade → Tutor (or Quiz/MockPaper/Analytics/Planner) → Response
+  Retrieval path: query rewrite → Redis retrieval cache (exact/semantic) 
+       → BM25 (PostgreSQL FTS) → hybrid (Gemini small_docs + BGE large_docs) 
+       → rerank → cache result
+
+--------------------------------------------------------------------------------
+2. PDF INGESTION — FULL WORKFLOW
+--------------------------------------------------------------------------------
+
+2.1 Entry point
+  • POST /api/upload: file (PDF), exam, subject, doc_type, year, chapter
+  • File saved to /tmp/examai_uploads/{doc_id}_{filename}
+  • Document row inserted in PostgreSQL (documents table): status = "pending"
+  • Celery task process_document.apply_async(..., queue=parse_queue)
+  • If S3_BUCKET_RAW set: background task uploads raw PDF to S3 (Tier 0)
+
+2.2 Celery pipeline (three queues)
+  • parse_queue  → process_document
+  • embed_queue  → embed_batch
+  • index_queue  → index_batch
+
+  process_document (parse_queue):
+    - parse_pdf(file_path) → pages (text), images (saved under /tmp/examai_imgs/{doc_id})
+    - Chunking: if page_count <= token_chunker_page_threshold (50): chunk_pages_fast (RecursiveCharacterTextSplitter); else token-aware chunking (BGE tokenizer, 512 tokens, 80 overlap)
+    - Child chunks + parent chunks; both deduplicated by content SHA256 (deduplicate_chunks_by_hash)
+    - Document size router: page_count < small_doc_page_threshold (100) → use_gemini=True, target_collection = exam_chunks_small; else BGE-M3, exam_chunks_large
+    - Optional: S3 Tier 1 upload (chunk metadata JSON) via upload_chunks_metadata
+    - For each batch of child/parent chunks: embed_batch.apply_async(..., queue=embed_queue)
+    - Optional: index_pdf_images (ColPali) for exam_page_images collection
+
+  embed_batch (embed_queue):
+    - use_gemini + target_collection: then embed_texts_gemini(texts) → dense 3072-d; else embed_texts (BGE-M3 or sentence-transformers) → dense + sparse
+    - Build points_payload and chunk_rows; index_batch.apply_async(..., queue=index_queue)
+
+  index_batch (index_queue):
+    - Qdrant upsert into target_collection (exam_chunks_small, exam_chunks_large, or legacy exam_chunks / exam_parent_chunks)
+    - PostgreSQL: INSERT INTO chunks (...) ON CONFLICT DO NOTHING (bulk)
+    - Last batch: UPDATE documents SET status='done', chunk_count, page_count
+
+2.3 Chunking and deduplication
+  • Child chunk size 512, parent 2048 (config: child_chunk_size, parent_chunk_size)
+  • Token-aware chunker used for docs with > 50 pages (token_chunk_size 512, overlap 80)
+  • Within a single document: deduplicate_chunks_by_hash removes chunks with identical SHA256(content)
+  • No document-level content hash: uploading the same PDF again creates a new document and new chunks (see Judge Q&A)
+
+--------------------------------------------------------------------------------
+3. WHY TWO AWS S3 BUCKETS?
+--------------------------------------------------------------------------------
+
+  • S3_BUCKET_RAW (Tier 0): stores raw PDF files.
+    - Purpose: durable archive, compliance, re-processing later.
+    - Key pattern: raw/{doc_id}/{filename}
+    - Can attach lifecycle rules to move objects to Glacier for cost savings.
+    - Separate bucket so lifecycle/access policies are independent from metadata.
+
+  • S3_BUCKET_CHUNKS (Tier 1): stores chunk metadata JSON per document.
+    - Purpose: cold storage of “what was indexed” (doc_id, exam, subject, chunk_count, content_preview, page ranges) without hitting PostgreSQL/Qdrant.
+    - Key pattern: chunks/{doc_id}.json
+    - Optional; if not set, ingestion still works. Used for analytics, debugging, or re-indexing from metadata.
+
+  Summary: Two buckets = separation of “raw assets” (Tier 0) vs “index metadata” (Tier 1), each with its own lifecycle and access pattern; AWS free tier friendly.
+
+--------------------------------------------------------------------------------
+4. REDIS — ROLES IN THE PROJECT
+--------------------------------------------------------------------------------
+
+  Redis is used in several independent ways (different logical “tiers”):
+
+  (1) Celery broker and result backend
+      - celery_broker_url: redis://localhost:6379/1
+      - celery_result_backend: redis://localhost:6379/2
+      - Queues: parse_queue, embed_queue, index_queue. Task results stored in DB 2.
+
+  (2) Retrieval cache (Tier 3 in “tiered retrieval”)
+      - redis_url: redis://localhost:6379/0 (default)
+      - Keys: examai:retrieval:{sha256(query|exam|subject)} with TTL retrieval_cache_ttl (e.g. 3600s)
+      - Value: JSON with chunks list + optional query embedding for semantic cache
+      - Exact match: get_cached_chunks(rewritten_query, exam, subject)
+      - Semantic match: get_cached_chunks_semantic(query_embedding, exam, subject) — scans up to semantic_cache_max_scan keys, cosine similarity >= semantic_cache_similarity_threshold (0.92)
+
+  (3) Chat answer cache
+      - Key: examai:answer:{md5(question|exam|subject|chapter)}
+      - Stores full ChatResponse JSON for repeated identical questions (shared across users)
+      - TTL: retrieval_cache_ttl
+
+  (4) Long-context RAG chapter summaries
+      - Key: csum:{exam}:{chapter}
+      - Value: JSON chapter summary (key_concepts, exam_importance, typical_questions, summary)
+      - TTL: 7 days (604800s) to avoid re-running map step for mock papers
+
+  (5) Ingestion start timestamp (optional)
+      - ingestion_start_key_ttl: Redis TTL for doc start timestamp (e.g. 86400s) if used for tracking
+
+  So: Redis = Celery transport + retrieval cache + chat cache + chapter summary cache. All optional for correctness but improve performance and cost.
+
+--------------------------------------------------------------------------------
+5. NEO4J — ROLE IN THE PROJECT
+--------------------------------------------------------------------------------
+
+  • Purpose: Knowledge graph of concepts and relationships extracted from chunk text.
+  • Build: Triggered by POST /api/quiz/build-graph (runs build_full_graph in background).
+  • Process: Reads chunks from PostgreSQL (exam, optional subject, limit); for each chunk, extract_entities(text, exam, subject, chapter) via LLM (OpenAI gpt-4o-mini in graph_builder) → JSON with entities (name, type: concept|formula|law|process, description) and relationships (from, to, relation: REQUIRES|PRODUCES|DERIVES_FROM|PART_OF|OPPOSITE_OF|USES). upsert_graph writes to Neo4j: Chapter nodes, Concept/Formula/Law/Process nodes, PART_OF to chapter, and relationship edges between entities.
+  • Usage:
+    - Graph RAG (app/rag/graph_rag.py): traverse graph for multi-hop style queries (optionally used in agentic RAG; currently multi_hop often uses Fusion/Hybrid to keep latency low).
+    - Planner agent (app/agents/nodes/planner.py): study plan respecting prerequisites from the Neo4j graph.
+  • Endpoints: /api/quiz/build-graph, /api/quiz/concept-map/{concept_name} (D3 visualization).
+
+--------------------------------------------------------------------------------
+6. QDRANT — ROLE AND COLLECTIONS
+--------------------------------------------------------------------------------
+
+  Qdrant is the vector (and hybrid) store for retrieval.
+
+  Collections:
+
+  • exam_chunks: main hybrid collection — dense (BGE-M3 1024-d) + sparse vectors; payload: exam, subject, chapter, topic, year, chunk_type, content, page_start, page_end, doc_name, etc. Used when not using adaptive retrieval or for legacy dense+sparse RRF.
+
+  • exam_parent_chunks: parent-level chunks, dense only (same dim as main).
+
+  • exam_page_images: image vectors from ColPali (128-d); used by multimodal RAG for “diagram / label / identify” queries.
+
+  • exam_communities: community summaries (dense); for graph/community-level retrieval if used.
+
+  • exam_chunks_small: adaptive path — documents with < 100 pages; embeddings from Gemini (models/gemini-embedding-001, 3072-d). Dense only.
+
+  • exam_chunks_large: adaptive path — documents with >= 100 pages; embeddings from BGE-M3 (or Snowflake Arctic) — 1024-d or 384-d. Dense only.
+
+  Adaptive retrieval (hybrid_retrieve in adaptive_retrieval.py):
+    - Queries both Gemini (query → embed_query_gemini → search exam_chunks_small) and BGE (embed_query → search exam_chunks_large), then merges and reranks. Optional BM25 pre-filter (PostgreSQL FTS) restricts vector search to candidate_chunk_ids.
+
+--------------------------------------------------------------------------------
+7. CELERY — ROLE IN THE PROJECT
+--------------------------------------------------------------------------------
+
+  • Role: Async, distributed PDF ingestion so the API returns immediately and heavy work runs in workers.
+  • Queues: parse_queue, embed_queue, index_queue (separate so you can scale parsers vs embedders vs indexers independently).
+  • Tasks:
+    - process_document: parse PDF, chunk, dedupe, optionally S3 Tier 1, then fan-out embed_batch tasks.
+    - embed_batch: embed one batch (Gemini or BGE-M3), then one index_batch task per batch.
+    - index_batch: Qdrant upsert + PostgreSQL bulk insert; last batch updates document status.
+  • Broker/backend: Redis DB 1 and 2 (see Redis section).
+  • Config: celery_embed_batch_size (e.g. 128), celery_index_batch_size (e.g. 500), ingestion_start_key_ttl.
+
+  Run workers:
+    celery -A tasks.celery_tasks worker -Q parse_queue -c 2
+    celery -A tasks.celery_tasks worker -Q embed_queue -c 2
+    celery -A tasks.celery_tasks worker -Q index_queue -c 4
+
+--------------------------------------------------------------------------------
+8. RAG STRATEGIES — COMPLETE LIST AND WHEN EACH IS USED
+--------------------------------------------------------------------------------
+
+  (1) Basic RAG (basic_rag.py): Dense retrieval from exam_chunks (or adaptive hybrid), single-shot generate. Baseline.
+
+  (2) Hybrid RAG (hybrid_rag.py): Dense + sparse RRF on exam_chunks, or when use_adaptive=True delegates to adaptive_retrieval (Redis → BM25 → Gemini small_docs + BGE large_docs → rerank). Used for factual/numerical and as fallback.
+
+  (3) HyDE (hyde_rag.py): Hypothetical Document Embeddings — LLM generates hypothetical answer, embed that, search; then retrieve real chunks and generate. Good for factual/definition; streaming path uses hyde_retrieve + expand_to_parent.
+
+  (4) Self-RAG (self_rag.py): Self-reflection retrieval: retrieve, generate, then critique and optionally re-retrieve. Used for conceptual.
+
+  (5) CRAG (crag.py): Corrective RAG — relevance threshold; if score too low, can use web (Tavily) or “textbook anyway” path. Safety net when adaptive_rag sees very low scores.
+
+  (6) Fusion RAG (fusion_rag.py): Multi-query or multi-vector fusion for high recall. Used for multi_hop in adaptive router (instead of Graph RAG to keep latency lower).
+
+  (7) Graph RAG (graph_rag.py): Neo4j traversal from query concepts; merge, dedupe, rerank. Available for multi-hop; agentic can dispatch to it.
+
+  (8) Multimodal RAG (multimodal_rag.py): Query exam_page_images (ColPali); if visual, can use vision LLM (e.g. GPT-4o). Used for visual query type.
+
+  (9) CAG (cag.py): Chapter-focused RAG (chapter-aware retrieval + generation). Used for numerical when chapter is present (formulas, chapter context). LLM: Gemini first, else GPT-4o.
+
+  (10) Long-Context RAG (long_context_rag.py): Map-reduce over chapters: map = chapter summaries (cached in Redis), reduce = mock paper or analysis. Used for mock paper generation and long-form tasks.
+
+  (11) Temporal RAG (temporal_rag.py): Time/year-aware retrieval and version comparison (syllabus old vs new year). Endpoints: topic heatmap, version-compare.
+
+  (12) Agentic RAG (agentic_rag.py): Inner LangGraph: classify → retrieve (dispatch by query_type) → grade → generate or rewrite → reflect → done/retry. Dispatches to the strategies above (hybrid, self_rag, graph_rag, multimodal_rag, cag, fusion_rag, crag). This is what the main tutor uses when you call /api/chat (via retriever_node in the main graph).
+
+  Adaptive router (adaptive_rag.py) mapping:
+    factual   → hybrid_rag
+    conceptual → self_rag
+    numerical  → hybrid_rag (or cag when chapter given in agentic)
+    multi_hop  → fusion_rag (not Neo4j in default config for latency)
+    visual    → multimodal_rag
+  Low score safety net: escalate to CRAG.
+
+--------------------------------------------------------------------------------
+9. LANGCHAIN / LANGGRAPH ORCHESTRATION
+--------------------------------------------------------------------------------
+
+  9.1 Main 8-agent graph (app/agents/graph.py)
+  - State: ExamAIState (user_query, exam, subject, chapter, student_id, session_id, intent, query_type, retrieved_chunks, graded_chunks, generated_answer, sources, rag_strategy_used, iteration_count, confidence, has_images, page_thumbnails, question_set, study_plan, mastery_map, etc.).
+  - Nodes: supervisor, router, retriever, grade, rewrite, tutor, reflect, quiz_gen, mock_paper, analytics, planner.
+  - Flow:
+    START → supervisor → route_intent:
+      DOUBT     → router → retriever → grade → (generate | rewrite) → tutor → reflect → (done | retry → rewrite → retriever …) → END
+      QUIZ      → quiz_gen → END
+      MOCK_PAPER → mock_paper → END
+      ANALYTICS → analytics → END
+      PLAN      → planner → END
+  - supervisor_node: keyword intent (generate paper, quiz, study plan, analytics, else DOUBT).
+  - router_node: classify_query (factual/conceptual/numerical/multi_hop/visual); formula-list forced to factual.
+  - retriever_node: agentic_rag(...) → fills retrieved_chunks, generated_answer (if strategy returns one), rag_strategy_used, confidence, has_images, page_thumbnails.
+  - grade_node / after_grade: if chunks sufficient and score ok → tutor; else rewrite and re-retrieve (up to max_rag_iterations).
+  - tutor_node: expand_to_parent, format context, diagram detection, TUTOR_PROMPT, follow-up questions, citations.
+  - quiz_gen: question_gen_node (see Quiz section).
+  - mock_paper: long_context_rag(task_type="mock_paper").
+  - Checkpointer: MemorySaver (thread_id = session_id or student_id).
+
+  9.2 Agentic RAG sub-graph (app/rag/agentic_rag.py)
+  - State: AgenticState (question, exam, subject, chapter, session_id, query_type, strategy, retrieved_chunks, graded_chunks, generated_answer, reflection_score, etc.).
+  - Nodes: classify, retrieve, grade, rewrite, generate, reflect.
+  - Flow: classify → retrieve → grade → (generate | rewrite → retrieve …) → generate → reflect → (done | retry → rewrite …).
+  - STRATEGY_MAP: factual→hybrid_rag, conceptual→self_rag, numerical→cag (if chapter) else hybrid, multi_hop→hybrid_rag, visual→multimodal_rag; fallback crag.
+  - Uses same get_llm / get_hyde_llm (Groq → Gemini → Ollama), EXAM_RAG_PROMPT, expand_to_parent, rerank (scores only; no cross-encoder in grade for speed).
+
+--------------------------------------------------------------------------------
+10. TUTOR BOT — CONCEPT-BASED REASONING WORKFLOW
+--------------------------------------------------------------------------------
+
+  - User sends question to POST /api/chat or WebSocket /api/chat/stream.
+  - Optional: Redis chat answer cache (key from question+exam+subject+chapter); if hit, return cached response.
+  - run_graph(question, exam, subject, chapter, student_id, session_id):
+    - Supervisor: DOUBT.
+    - Router: query_type (factual/conceptual/numerical/multi_hop/visual).
+    - Retriever: agentic_rag:
+      - Classify → choose strategy (e.g. hybrid_rag, self_rag, fusion_rag, multimodal_rag, cag, crag).
+      - Retrieve: tiered retrieval (Redis exact/semantic → BM25 candidates → Gemini small_docs + BGE large_docs → rerank) or strategy-specific retrieval.
+      - Grade: use chunk scores; optionally skip cross-encoder for demo speed.
+      - Generate or rewrite (up to max_rag_iterations).
+    - Grade node: decide generate vs rewrite.
+    - Tutor node: expand_to_parent for context, TUTOR_PROMPT (answer + key concepts + citation), diagram note, follow-up questions (FOLLOWUP_PROMPT), format sources.
+  - Response: generated_answer, sources, query_type, rag_strategy_used, iteration_count, has_diagram, page_thumbnails, confidence, related_topics.
+  - Chat history persisted for logged-in user (chat_messages table).
+  - Streaming: classify_query → send meta (query_type, strategy) → adaptive_rag_stream (factual: HyDE retrieve + expand + EXAM_RAG_PROMPT stream; else hybrid_rag_stream).
+
+--------------------------------------------------------------------------------
+11. QUIZ GENERATION — WORKFLOW
+--------------------------------------------------------------------------------
+
+  - POST /api/quiz/generate-questions: QuestionGenerateRequest (exam, subject, chapter, n_questions, difficulty, bloom_level).
+  - question_gen_node(state):
+    - Parse user_query for n_qs, bloom, difficulty.
+    - Context gathering (lightweight, avoid heavy fusion): (1) DB chunks by exam+chapter+subject if chapter given; (2) if not, hybrid_retrieve(use_adaptive can be false for speed) with chapter/topic hint; (3) DB by exam+subject with chapter preference; (4) exam-only; (5) single hybrid_retrieve as last resort.
+    - generate_questions (bloom_classifier): Bloom-level-specific prompt (GENERATE_PROMPTS), QUESTION_GEN_PROMPT, get_llm() (Groq/Gemini).
+    - Parse JSON questions (PARSE_QS_PROMPT): id, text, type, options A–D, correct, bloom_level, difficulty, chapter, explanation.
+    - estimate_irt_difficulty(question_text, bloom_level, difficulty_label): heuristic b-parameter for IRT.
+    - _save_questions_to_db: INSERT into questions table ON CONFLICT DO NOTHING.
+  - Return: questions_text, questions (normalized for frontend), exam, bloom_level, n_questions, difficulty, subject, chapter.
+
+  Mock paper: POST /api/quiz/generate-paper → long_context_rag(task_type="mock_paper", subject required). Map: chapter summaries (Redis-cached); Reduce: REDUCE_PAPER_PROMPT with get_llm().
+
+--------------------------------------------------------------------------------
+12. MODELS — EVERY MODEL AND PROVIDER USED
+--------------------------------------------------------------------------------
+
+  Embeddings:
+  - BGE-M3 (BAAI/bge-m3): default; 1024-d dense + sparse (FlagEmbedding). Used for exam_chunks (hybrid) and exam_chunks_large (adaptive).
+  - Snowflake Arctic (Snowflake/snowflake-arctic-embed-s): optional; 384-d; set EMBEDDING_MODEL and EMBEDDING_DIM=384. Used when configured; on macOS often forced to CPU to avoid MPS crash. Can be used for exam_chunks_large if dimension matches.
+  - Gemini (models/gemini-embedding-001): 3072-d; used for small docs (< 100 pages) → exam_chunks_small. embed_texts_gemini, embed_query_gemini in gemini_embedder.py.
+
+  LLMs (tutor, quiz, agentic, CAG, graph builder, etc.):
+  - Groq: primary. groq_model e.g. llama-3.1-8b-instant or llama-3.3-70b-versatile. Used for get_llm(), HyDE, tutor, question gen, reflection (langchain_groq.ChatGroq).
+  - Gemini (gemini-1.5-flash): fallback when Groq not set or fails. ChatGoogleGenerativeAI. Used for tutor, CAG (first try), question gen.
+  - Ollama (e.g. mistral): local fallback. ollama_base_url, ollama_tutor_model, ollama_hyde_model. Used for get_llm() and get_hyde_llm() when Groq/Gemini unavailable.
+  - OpenAI (gpt-4o-mini, gpt-4o): optional. graph_builder (entity extraction), CAG fallback, multimodal_rag (vision), study_plan fallback. Not used in default “no OpenAI” setup.
+
+  Reranker:
+  - BGE-reranker (BAAI/bge-reranker-v2-m3 or bge-reranker-large): CrossEncoder in reranker.py; used after hybrid retrieval in adaptive_retrieval.
+
+  Multimodal:
+  - ColPali: 128-d image embeddings for exam_page_images (ingestion/image_indexer.py).
+  - GPT-4o: used in multimodal_rag for vision when OpenAI key is set; otherwise image retrieval only.
+
+  Other:
+  - Bloom classifier + generator: same get_llm() (Groq/Gemini) in bloom_classifier.py (classify_bloom_level, generate_questions).
+
+--------------------------------------------------------------------------------
+13. MULTI-MODAL RAG
+--------------------------------------------------------------------------------
+
+  - Text: dense (BGE-M3 / Gemini) + sparse (BGE-M3) in Qdrant; hybrid retrieval and reranker.
+  - Images: PDF pages rendered to images during parse_pdf; ColPali embeds them → exam_page_images (128-d). multimodal_rag: query embedded with same ColPali (or text path); search exam_page_images; if visual and OpenAI available, can call vision LLM (e.g. GPT-4o) with image for “label diagram” style answers.
+  - “Multi-modal” here = text RAG + image RAG (same Qdrant with different collections); optional vision LLM for image QA.
+
+--------------------------------------------------------------------------------
+14. SOFTWARE STACK SUMMARY
+--------------------------------------------------------------------------------
+
+  - Backend: FastAPI, Pydantic, SQLAlchemy (async + sync), PostgreSQL (metadata, chunks, FTS for BM25), Redis (Celery, caches), Qdrant (vectors), Neo4j (knowledge graph), Celery (async tasks), LangChain / LangGraph (orchestration, prompts, LLM/embedding interfaces).
+  - Embedding libs: FlagEmbedding (BGE-M3), sentence-transformers (fallback + reranker), google-generativeai (Gemini embeddings).
+  - LLM libs: langchain-groq, langchain-google-genai, langchain-ollama, langchain-openai (optional).
+  - PDF: parser (e.g. PyMuPDF/fitz) in ingestion/parser; chunking: LangChain RecursiveCharacterTextSplitter or token-aware (BGE tokenizer).
+  - Auth: JWT (HS256), bcrypt passwords (app/core/auth.py).
+  - Observability: LangSmith (if langchain_api_key set), Prometheus /metrics (if instrumentator installed).
+  - ML/IRT: app/ml/irt.py (update_student_theta), app/ml/sm2.py (SM-2 spaced repetition), app/ml/bloom_classifier.py (Bloom level + question generation).
+  - AWS: boto3 for S3 (Tier 0 and Tier 1).
+
+--------------------------------------------------------------------------------
+15. JUDGE Q&A — ANTICIPATED QUESTIONS AND ANSWERS
+--------------------------------------------------------------------------------
+
+  Q: What happens if I upload the same PDF again?
+  A: Each upload gets a new document UUID and is processed independently. There is no file-level or content-hash deduplication. So the same PDF uploaded twice creates two documents and two sets of chunks in PostgreSQL and Qdrant. Chunk-level deduplication (by SHA256 of content) only runs within a single document, so you will have duplicate content in the index from the two uploads. A future improvement would be to compute a document content hash at upload and either skip processing or merge into an existing document.
+
+  Q: Why two S3 buckets?
+  A: Tier 0 (raw PDFs) is for long-term archive and can use lifecycle rules (e.g. Glacier). Tier 1 (chunk metadata JSON) is for lightweight “what was indexed” storage and analytics. Separating them allows different retention and access policies and keeps raw storage costs and metadata access patterns independent.
+
+  Q: Why this RAG architecture for the tutor?
+  A: We use an adaptive, tiered design: (1) Redis cache for repeated questions (exact + semantic) to reduce latency and cost. (2) Query rewriting for consistent cache keys and better retrieval. (3) BM25 (PostgreSQL FTS) first to restrict vector search to keyword-relevant chunks. (4) Dual embedding spaces: Gemini for small docs (high-quality, 3072-d) and BGE-M3 (or Arctic) for large docs (scalable, 1024/384-d). (5) Reranker (BGE-reranker) for final precision. (6) Agentic RAG sub-graph to choose strategy by query type (factual→hybrid, conceptual→self_rag, multi_hop→fusion, visual→multimodal, numerical→cag/hybrid) and to retry with rewritten query when relevance is low. This balances latency, cost, and accuracy across many question types.
+
+  Q: Why use Redis?
+  A: (1) Celery broker and result backend for async ingestion. (2) Retrieval cache (exact + semantic) for hottest queries. (3) Chat answer cache for identical questions. (4) Long-context chapter summary cache for mock papers. All improve response time and reduce repeated LLM/embedding calls.
+
+  Q: Why Neo4j?
+  A: To represent concepts and relationships (REQUIRES, PART_OF, DERIVES_FROM, etc.) extracted from textbook chunks. Used for Graph RAG (multi-hop) and study plan prerequisites. Build is on-demand via /api/quiz/build-graph so we don’t block ingestion.
+
+  Q: Why Qdrant?
+  A: Native support for dense + sparse (hybrid) and multiple named vectors; we use exam_chunks (dense+sparse RRF), exam_chunks_small (Gemini 3072-d), exam_chunks_large (BGE/Arctic), and exam_page_images (ColPali 128-d). Filtering by exam, subject, chapter is done via payload filters.
+
+  Q: Why Celery?
+  A: PDF parsing and embedding are CPU/GPU-heavy and can take minutes. Celery allows the upload API to return immediately and scale parse/embed/index workers independently. Three queues (parse, embed, index) let us optimize concurrency per stage (e.g. more index workers for Qdrant/Postgres writes).
+
+  Q: Why Groq and Gemini?
+  A: Groq gives very low latency for the tutor and question generation (primary). Gemini provides a free-tier fallback and is used for small-doc embeddings (3072-d) and as LLM fallback when Groq is unavailable or rate-limited. Together they avoid mandatory OpenAI spend while keeping quality and speed.
+
+  Q: Where is Snowflake used?
+  A: Snowflake Arctic (Snowflake/snowflake-arctic-embed-s) is an optional embedding model. You set EMBEDDING_MODEL and EMBEDDING_DIM=384; it’s used for embedding when configured (typically for exam_chunks_large). The codebase supports it via sentence-transformers fallback and dimension handling; on macOS we force CPU for Arctic to avoid MPS crashes.
+
+--------------------------------------------------------------------------------
+16. FILE REFERENCE — KEY FILES
+--------------------------------------------------------------------------------
+
+  Config: app/core/config.py
+  Entry: app/main.py
+  Upload: app/api/routes/upload.py
+  Chat: app/api/routes/chat.py
+  Quiz: app/api/routes/quiz.py
+  S3: app/storage/s3_tiers.py
+  Celery: tasks/celery_tasks.py
+  Indexer/Qdrant: app/ingestion/indexer.py
+  Embedder: app/ingestion/embedder.py
+  Gemini embedder: app/ingestion/gemini_embedder.py
+  Parser/chunker: app/ingestion/parser.py, chunker.py, token_chunker.py
+  Graph builder: app/ingestion/graph_builder.py
+  Main graph: app/agents/graph.py
+  State: app/agents/state.py
+  Tutor: app/agents/nodes/tutor.py
+  Question gen: app/agents/nodes/question_gen.py
+  RAG: app/rag/adaptive_rag.py, adaptive_retrieval.py, agentic_rag.py, basic_rag.py, hybrid_rag.py, hyde_rag.py, self_rag.py, crag.py, fusion_rag.py, graph_rag.py, multimodal_rag.py, cag.py, long_context_rag.py, temporal_rag.py, retrieval_cache.py, reranker.py, bm25_retrieval.py, query_rewriting.py
+  DB: app/models/database.py
+  Redis: app/core/redis.py
+  Auth: app/api/routes/auth.py, app/core/auth.py
+  ML: app/ml/irt.py, app/ml/sm2.py, app/ml/bloom_classifier.py
+
+--------------------------------------------------------------------------------
+END OF DOCUMENT
+================================================================================

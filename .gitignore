@@ -1,0 +1,60 @@
+cat > .gitignore << 'EOF'
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Virtual environments
+venv/
+.env/
+.env.*/
+.venv/
+.python-version
+backend/#/
+backend/if/
+backend/needed/
+backend/recreate/
+
+# Redis dump
+dump.rdb
+
+# Node / frontend
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.vite/
+.next/
+.out/
+coverage/
+
+# Logs
+*.log
+logs/
+*.tmp
+
+# MacOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Editor/IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Qdrant / local data / cache
+data/
+tmp/
+.cache/
+EOF
+# Env files
+backend/.env

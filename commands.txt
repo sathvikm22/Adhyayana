@@ -1,0 +1,53 @@
+cd ~/Desktop/Adhyayana/backend
+
+# 1) (Optional) Create and activate a virtualenv if you aren’t already using one
+python3 -m venv .venv
+source .venv/bin/activate
+
+# 2) Install backend dependencies
+pip install -r requirements.txt
+
+# 3) Make sure backend/.env is filled with your real URLs and API keys
+#    (Postgres DATABASE_URL, QDRANT_URL, REDIS_URL, NEO4J_URI, S3, OPENAI_API_KEY / GROQ_API_KEY / GEMINI_API_KEY, etc.)
+
+# 4) Run the FastAPI app on port 8000
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+
+
+cd ~/Desktop/Adhyayana/backend
+source .venv/bin/activate
+
+celery -A tasks.celery_tasks worker --loglevel=info
+
+
+
+
+
+
+cd ~/Desktop/Adhyayana/frontend
+
+# 1) Install frontend deps
+npm install
+
+# 2) (Optional) Set VITE_API_URL if you prefer env-based URL.
+#    Not strictly required because vite.config.ts already proxies /api to http://localhost:8000.
+#    Example:
+# echo 'VITE_API_URL="http://localhost:8000"' > .env.local
+
+# 3) Run the dev server on port 8080
+npm run dev
+
+
+
+
+
+(base) sathvikmadhyastha@Sathviks-MacBook-Air Adhyayana % docker run \
+  --name examai-neo4j \
+  -p 7474:7474 -p 7687:7687 \
+  -e NEO4J_AUTH=neo4j/examai_neo4j \
+  neo4j:5
+
+
+
+docker start examai-neo4j
